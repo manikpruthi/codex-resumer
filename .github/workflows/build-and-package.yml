@@ -1,0 +1,51 @@
+name: Build & Package (arm64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    name: Test, Build & Package (Apple Silicon arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify runner architecture and toolchain
+        run: |
+          uname -m
+          [ "$(uname -m)" = "arm64" ]
+          sw_vers
+          swiftc --version
+
+      - name: Run offline fixture tests and --dump smoke check
+        run: ./test.sh
+
+      - name: Build and package Apple Silicon DMG
+        run: ./package.sh
+
+      - name: Verify packaged DMG contents and checksum
+        run: |
+          (cd release && shasum -a 256 -c SHA256SUMS.txt)
+          MOUNT_DIR="$(mktemp -d)"
+          trap 'hdiutil detach "$MOUNT_DIR" -quiet || true; rmdir "$MOUNT_DIR" || true' EXIT
+          hdiutil attach release/CodexResumer-*-arm64.dmg -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          APP_BIN="$MOUNT_DIR/Codex Resumer.app/Contents/MacOS/CodexResumer"
+          [ "$(lipo -archs "$APP_BIN")" = "arm64" ]
+          codesign --verify --strict --verbose=2 "$MOUNT_DIR/Codex Resumer.app"
+
+      - name: Upload packaged DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codex-resumer-arm64-dmg
+          path: |
+            release/*.dmg
+            release/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error

@@ -16,29 +16,31 @@ A tiny macOS menu-bar app that continues your Codex chats automatically once a u
 
 ## Requirements
 
-- macOS 13 or later (universal binary: Apple silicon and Intel)
+- macOS 13 or later (Apple silicon / `arm64`)
 - The Codex desktop app (bundled in `/Applications/ChatGPT.app`) or the standalone `Codex.app`
 - To build: Xcode Command Line Tools (`swiftc`)
 
 ## Install
 
-### Option 1: DMG
+### Option 1: DMG (local or GitHub Actions artifact)
 
-1. Run `./package.sh` (or take a DMG from a release) and open `release/CodexResumer-<version>.dmg`.
-2. Drag **Codex Resumer** to **Applications** and launch it.
+1. Run `./package.sh`, or download the `codex-resumer-arm64-dmg` artifact from a manual **Build & Package (arm64)** run (see [docs/releasing.md](docs/releasing.md)).
+2. Open `release/CodexResumer-<version>-arm64.dmg` (if downloaded from Actions, verify `SHA256SUMS.txt` with `shasum -a 256 -c SHA256SUMS.txt` first).
+3. Drag **Codex Resumer** to **Applications** and launch it. Because builds are ad-hoc signed and not notarized, macOS Gatekeeper may require right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway**) on first launch.
 
 ### Option 2: Build from source
 
 ```bash
-./build.sh            # debug build
-./build.sh release    # optimized build
+./build.sh            # debug build (arm64)
+./build.sh release    # optimized build (arm64)
 open "$HOME/Library/Caches/CodexResumerBuild/Codex Resumer.app"
 ```
 
-### Option 3: Build and package a DMG
+### Option 3: Test and package a DMG
 
 ```bash
-./package.sh          # → release/CodexResumer-<version>.dmg
+./test.sh             # offline fixture tests + arm64 --dump smoke check
+./package.sh          # → release/CodexResumer-<version>-arm64.dmg + SHA256SUMS.txt
 ```
 
 ## Permissions
@@ -89,11 +91,22 @@ This prints usage, the computed resume time, the paused chats (✓ = will auto-r
 
 ```
 codex-resumer/
-├── Sources/main.swift        # the whole app (~600 lines)
-├── Resources/Info.plist      # LSUIElement menu-bar app
-├── docs/screenshots/menu.png # rendered with --snapshot
-├── build.sh                  # universal build + ad-hoc sign
-├── package.sh                # release build → DMG in release/
+├── .github/workflows/
+│   └── build-and-package.yml  # manual workflow_dispatch build & DMG artifact (arm64)
+├── Sources/
+│   ├── Core.swift             # SQLite, rate-limit parsing, selection & retry policy
+│   └── main.swift             # AppKit menu-bar UI, Accessibility typing & CLI flags
+├── Tests/
+│   ├── CodexResumerTests.swift # offline fixture tests
+│   └── Fixtures/              # JSON rate-limit & SQLite session fixtures
+├── Resources/Info.plist       # LSUIElement menu-bar app
+├── docs/
+│   ├── releasing.md           # manual Actions flow, artifact install & Mac-only checks
+│   └── screenshots/menu.png   # rendered with --snapshot
+├── AGENTS.md                  # agent rules and verification commands
+├── build.sh                   # arm64 build + ad-hoc sign
+├── test.sh                    # offline fixture tests + arm64 --dump smoke check
+├── package.sh                 # release build → arm64 DMG + SHA256SUMS.txt in release/
 └── README.md
 ```
 

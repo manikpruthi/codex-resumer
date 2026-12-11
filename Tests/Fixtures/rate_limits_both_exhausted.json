@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1797000000,"windowDurationMins":300},"secondary":{"usedPercent":100,"resetsAt":1797100000,"windowDurationMins":10080}}}}
