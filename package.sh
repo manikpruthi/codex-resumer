@@ -21,7 +21,7 @@ trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$STAGE/$BUNDLE_NAME.app"
 ln -s /Applications "$STAGE/Applications"
 
-if diskutil image --help >/dev/null 2>&1; then
+if diskutil image create from --help 2>&1 | grep -q -- '--volumeName'; then
     diskutil image create from --format UDZO --volumeName "$BUNDLE_NAME" \
         "$STAGE" "$RELEASE_DIR/$DMG_NAME" >/dev/null
 else
