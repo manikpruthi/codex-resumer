@@ -114,11 +114,14 @@ jobs:
           unset CERT_P12_B64
           KC_PASSWORD="$(openssl rand -hex 32)"
           security create-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
           security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
           security import "$TMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
           unset CERT_PASSWORD
           rm -f "$TMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASSWORD" "$KEYCHAIN" >/dev/null
+          security find-identity -p codesigning "$KEYCHAIN" | grep -F "$EXPECTED_SHA1"
+          security find-certificate -p "$KEYCHAIN" | openssl x509 -outform DER | shasum -a 256 | grep '^5f1e7b06c8837493ee66437c5dcba0b5daa6290f027fa93e85825b75fdd72f95 '
           unset KC_PASSWORD
           REQ="identifier \"$ID\" and certificate leaf = H\"$EXPECTED_SHA1\""
           codesign --force --timestamp=none --keychain "$KEYCHAIN" \
