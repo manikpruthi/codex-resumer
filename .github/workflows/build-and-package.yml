@@ -2,6 +2,11 @@ name: Build & Package (arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      self_sign:
+        description: Include a self-signed installer (owner on main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,5 +52,92 @@ jobs:
           path: |
             release/*.dmg
             release/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  self-sign:
+    name: Re-sign verified arm64 DMG with owner certificate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      github.repository == 'manikpruthi/codex-resumer' &&
+      github.actor == 'manikpruthi' &&
+      github.triggering_actor == 'manikpruthi' &&
+      inputs.self_sign
+    needs: build-and-package
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    environment: local-signing
+    steps:
+      - name: Download verified build from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: codex-resumer-arm64-dmg
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Sign app and rebuild DMG
+        shell: bash
+        env:
+          CERT_P12_B64: ${{ secrets.MAC_SIGN_P12 }}
+          CERT_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+          EXPECTED_SHA1: B5A7080245F1506326A1C2E6323612DA91B01575
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$CERT_P12_B64" && -n "$CERT_PASSWORD" && "$EXPECTED_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]]
+          TMP="$(mktemp -d "$RUNNER_TEMP/self-sign.XXXXXX")"
+          KEYCHAIN="$TMP/signing.keychain-db"
+          MOUNT="$TMP/mount"
+          STAGE="$TMP/stage"
+          OUT="$RUNNER_TEMP/signed-dmg"
+          trap 'hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true; security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
+          mkdir "$MOUNT" "$STAGE" "$OUT"
+          INPUT="$RUNNER_TEMP/build-artifact"
+          shopt -s nullglob
+          IMAGES=("$INPUT"/CodexResumer-*-arm64.dmg)
+          [[ ${#IMAGES[@]} == 1 ]]
+          IMAGE="${IMAGES[0]}"
+          (cd "$INPUT" && shasum -a 256 -c SHA256SUMS.txt)
+          hdiutil attach "$IMAGE" -nobrowse -readonly -mountpoint "$MOUNT" -quiet
+          APP="$STAGE/Codex Resumer.app"
+          ditto "$MOUNT/Codex Resumer.app" "$APP"
+          ln -s /Applications "$STAGE/Applications"
+          ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+          [[ "$ID" == 'com.manikpruthi.codexresumer' ]]
+          [[ "$(lipo -archs "$APP/Contents/MacOS/CodexResumer")" == arm64 ]]
+          codesign --verify --deep --strict "$APP"
+          hdiutil detach "$MOUNT" -quiet
+          printf '%s' "$CERT_P12_B64" | base64 -D > "$TMP/cert.p12"
+          unset CERT_P12_B64
+          KC_PASSWORD="$(openssl rand -hex 32)"
+          security create-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
+          security import "$TMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          unset CERT_PASSWORD
+          rm -f "$TMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASSWORD" "$KEYCHAIN" >/dev/null
+          unset KC_PASSWORD
+          REQ="identifier \"$ID\" and certificate leaf = H\"$EXPECTED_SHA1\""
+          codesign --force --timestamp=none --keychain "$KEYCHAIN" \
+            --sign "$EXPECTED_SHA1" --requirements "=designated => $REQ" "$APP"
+          codesign --verify --deep --strict -R "=$REQ" "$APP"
+          codesign -d -r- "$APP"
+          hdiutil create -volname 'Codex Resumer' -srcfolder "$STAGE" -format UDZO "$OUT/$(basename "$IMAGE")" >/dev/null
+          codesign --force --timestamp=none --keychain "$KEYCHAIN" --sign "$EXPECTED_SHA1" "$OUT/$(basename "$IMAGE")"
+          codesign --verify --strict -R "=certificate leaf = H\"$EXPECTED_SHA1\"" "$OUT/$(basename "$IMAGE")"
+          security delete-keychain "$KEYCHAIN"
+          hdiutil attach "$OUT/$(basename "$IMAGE")" -nobrowse -readonly -mountpoint "$MOUNT" -quiet
+          codesign --verify --deep --strict -R "=$REQ" "$MOUNT/Codex Resumer.app"
+          hdiutil detach "$MOUNT" -quiet
+          (cd "$OUT" && shasum -a 256 "$(basename "$IMAGE")" > SHA256SUMS.txt)
+
+      - name: Upload self-signed DMG
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codex-resumer-arm64-self-signed-dmg
+          path: ${{ runner.temp }}/signed-dmg/
           retention-days: 7
           if-no-files-found: error
