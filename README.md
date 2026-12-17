@@ -6,10 +6,10 @@ A tiny macOS menu-bar app that continues your Codex chats automatically once a u
 
 ## Features
 
-- **Auto-resume after reset**: finds Codex chats whose last turn stopped with *"You've hit your usage limit"*, waits until the limit actually resets, then opens each chat and sends your message (default `continue`).
-- **Handles both windows**: if the 5-hour and weekly limits are both exhausted, it waits for the later of the two resets.
+- **Auto-resume after reset**: finds Codex chats whose last turn stopped with *"You've hit your usage limit"*, checks when Codex allows usage again, then opens each chat and sends your message (default `continue`).
+- **Handles both windows**: Codex reports when usage is available again, including after an early reset.
 - **Live usage in the menu**: 5-hour and weekly usage with their reset times, read from Codex's own `account/rateLimits/read` API.
-- **Pick which chats resume**: every paused chat is ticked by default. Click one to untick it and it is skipped; your choice is remembered. Hold **⌥ Option** to swap each row for *Open in Codex*. **Resume Selected Now** sends the message straight away, which is useful after spending a reset credit.
+- **Pick which chats resume**: every paused chat is ticked by default. Click a chat to change its selection. The menu tells you when all paused chats are skipped, and your choices persist across launches. Hold **⌥ Option** to swap each row for *Open in Codex*. **Resume Selected Now** attempts every selected paused chat, including ones that have reached their automatic retry limit.
 - **Editable message**, **Launch at Login**, and an on/off toggle.
 - **Lightweight**: one AppKit binary with no SwiftUI and no web views, about 12 MB footprint (CodexReset measured 37 MB on the same machine). The 60 s check is a single read-only SQLite query of about 4 ms. `codex` itself runs only briefly, when a chat is paused or when you open the menu.
 - **Safe by design**: it never redeems rate-limit reset credits, never edits Codex's config, and opens Codex's databases read-only.
@@ -70,13 +70,13 @@ Diagnostics:
 "/Applications/Codex Resumer.app/Contents/MacOS/CodexResumer" --dump
 ```
 
-This prints usage, the computed resume time, the paused chats (✓ = will auto-resume) and the Accessibility state.
+This prints usage, whether Codex allows ordinary usage, whether auto-resume is enabled, which paused chats are selected (✓), and the Accessibility state.
 
 ## How it works
 
-1. **Detect** (every 60 s, and on wake): a read-only query on `~/.codex/thread_history_1.sqlite` finds threads whose most recent turn has `status = 'failed'` and `codexErrorInfo = usageLimitExceeded` (within the last 8 days, not archived). Titles come from `~/.codex/state_5.sqlite`.
-2. **Schedule**: while something is paused, it starts `codex app-server` for about 2 s and calls `account/rateLimits/read`. Every window at 100% has a `resetsAt`, and the resume time is the latest of those plus 20 s. There is no other timer: the 60 s tick compares wall-clock time, so sleep and wake need no special handling.
-3. **Confirm and resume**: at the resume time it reads usage again. If it is still limited, it reschedules. Otherwise, for each paused chat it opens `codex://threads/<id>`, waits for Codex to come to the front, focuses the composer through the accessibility tree, types the message and presses Return. Every keystroke first checks that Codex is still the frontmost app, so text never lands in another app. Afterwards it switches back to the app you were using.
+1. **Detect** (every 60 s, and on wake): a read-only query on `~/.codex/thread_history_1.sqlite` finds threads whose most recent turn has `status = 'failed'` and `codexErrorInfo = usageLimitExceeded` (within the last 8 days, not archived). Titles come from `~/.codex/state_5.sqlite`. If Codex has removed a database’s write-ahead log after a checkpoint, the app queries a private copy. If a scan fails, the menu reports the read error and the next check retries.
+2. **Check usage**: every 60 s while a selected chat is waiting, it calls `account/rateLimits/read` through a short-lived `codex app-server` process. A fresh response can trigger auto-resume even when the displayed reset estimate is still in the future.
+3. **Confirm and resume**: it waits for Codex to explicitly allow ordinary usage. When usage is available, before each attempt it checks that the chat is still paused and selected. It opens `codex://threads/<id>` and checks the focused Codex composer before typing and again before pressing Return. The menu reports success once Codex records the resume message in a new turn in the expected chat. Afterwards it switches back to the app you were using.
 
 **Why GUI typing rather than an API call?** The desktop app runs its app-server over stdio, so no other process can connect to it. Every open chat also holds a writer lock in `~/.codex/thread-writer-locks/`, so a second `codex app-server` that tries to resume the thread fails with *"already has an active writer"*. Typing into the app is the one way to continue a chat that the desktop app is showing.
 
@@ -84,7 +84,8 @@ This prints usage, the computed resume time, the paused chats (✓ = will auto-r
 
 - Resuming brings Codex to the front for a few seconds per chat. If you are typing at that moment, focus moves.
 - Chats running in the **terminal** Codex CLI (TUI) are listed but can't be typed into. Resume those yourself.
-- Each failed turn gets at most 3 attempts, and each chat at most one automatic nudge every 15 minutes, so an unexpected limit can't cause a resume loop.
+- Each failed turn gets up to three automatic attempts, spaced at least 15 minutes apart per chat. It stays visible for a manual retry.
+- The composer must be empty and accessible. A draft or a focus change can interrupt the resume attempt.
 - This relies on Codex's local file layout (`thread_history_1.sqlite`, `state_5.sqlite`) and the `codex://threads/` link, which could change in a future Codex update.
 
 ## Project layout

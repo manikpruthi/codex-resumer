@@ -50,7 +50,7 @@ printf '%s\n' "$DUMP_OUT"
 
 printf '%s\n' "$DUMP_OUT" | grep -q "5-hour: 100% used"
 printf '%s\n' "$DUMP_OUT" | grep -q "Weekly: 100% used"
-printf '%s\n' "$DUMP_OUT" | grep -q "limited: true"
+printf '%s\n' "$DUMP_OUT" | grep -q "Ordinary usage allowed: true"
 printf '%s\n' "$DUMP_OUT" | grep -q "Fix parser  \[thread-alpha\]"
 printf '%s\n' "$DUMP_OUT" | grep -q "Fallback Title Beta  \[thread-beta\]"
 printf '%s\n' "$DUMP_OUT" | grep -q "thread-gamma  \[thread-gamma\]"

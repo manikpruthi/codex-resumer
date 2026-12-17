@@ -101,6 +101,8 @@ struct CodexResumerTests {
             }
 
             expect(CodexCLI.parse([:]) == nil, "missing rateLimits returns nil")
+            let unknown = CodexCLI.parse(["rateLimits": ["primary": ["usedPercent": 20]]])
+            expect(unknown != nil && unknown?.allowed == nil, "missing usage permission is unknown, not granted")
         }
 
         // 2. Offline JSON-RPC round-trip via mock codex app-server
@@ -158,12 +160,12 @@ struct CodexResumerTests {
 
             let withoutState = ChatDB.pausedChats(codexHome: historyOnlyDir, now: anchorNow)
             expectEqual(
-                withoutState.map(\.threadID),
+                withoutState?.map(\.threadID),
                 ["thread-alpha", "thread-beta", "thread-gamma", "thread-archived"],
                 "without state_5.sqlite, selects all non-stale latest-failed usageLimitExceeded threads in chronological order"
             )
             expectEqual(
-                withoutState.first?.title,
+                withoutState?.first?.title,
                 "thread-alpha",
                 "without state_5.sqlite, title falls back to threadID"
             )
@@ -185,14 +187,14 @@ struct CodexResumerTests {
             )
 
             // 4. Selection, retry cap, and cooldown policy
-            let eligible = ResumePolicy.eligibleChats(selected, attempts: ["turn-a2": 3, "turn-b1": 2])
+            let eligible = ResumePolicy.eligibleChats(selected ?? [], attempts: ["turn-a2": 3, "turn-b1": 2])
             expectEqual(eligible.map(\.threadID), ["thread-beta", "thread-gamma"], "drops turns with >= 3 attempts")
 
             let chosen = ResumePolicy.selectedChats(eligible, excluded: ["thread-gamma"])
             expectEqual(chosen.map(\.threadID), ["thread-beta"], "drops user-excluded thread IDs")
 
             let cooled = ResumePolicy.dueChats(
-                selected,
+                selected ?? [],
                 lastAttempt: [
                     "thread-alpha": anchorNow.addingTimeInterval(-300),
                     "thread-beta": anchorNow.addingTimeInterval(-901),
@@ -203,7 +205,7 @@ struct CodexResumerTests {
             expectEqual(cooled.map(\.threadID), ["thread-beta", "thread-gamma"], "respects 900s per-thread cooldown")
 
             let forced = ResumePolicy.dueChats(
-                selected,
+                selected ?? [],
                 lastAttempt: ["thread-alpha": anchorNow.addingTimeInterval(-10)],
                 now: anchorNow,
                 force: true

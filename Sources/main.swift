@@ -7,6 +7,7 @@
 
 import AppKit
 import ApplicationServices
+import OSLog
 import ServiceManagement
 
 // MARK: - Typing into the Codex desktop app
@@ -28,7 +29,7 @@ enum Typist {
         guard trusted, let url = URL(string: "codex://threads/\(threadID)") else {
             completion(false); return
         }
-        NSWorkspace.shared.open(url)
+        guard NSWorkspace.shared.open(url) else { completion(false); return }
         waitForCodex(deadline: Date().addingTimeInterval(20)) { ok in
             guard ok else { completion(false); return }
             // Give the chat view time to load before focusing the composer.
@@ -36,12 +37,26 @@ enum Typist {
                 guard codexIsFrontmost, let app = NSWorkspace.shared.frontmostApplication else {
                     completion(false); return
                 }
-                focusComposer(pid: app.processIdentifier)
+                let pid = app.processIdentifier
+                guard let composer = findComposer(pid: pid),
+                      let value = attribute(composer, kAXValueAttribute) as? String else {
+                    completion(false); return
+                }
+                let draft = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                let placeholder = attribute(composer, kAXDescriptionAttribute) as? String
+                guard draft.isEmpty || draft == placeholder,
+                      AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+                    completion(false); return
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    guard codexIsFrontmost else { completion(false); return }
+                    guard isFocused(composer, pid: pid) else { completion(false); return }
                     type(text)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        guard codexIsFrontmost else { completion(false); return }
+                        guard isFocused(composer, pid: pid),
+                              let entered = attribute(composer, kAXValueAttribute) as? String,
+                              entered.trimmingCharacters(in: .whitespacesAndNewlines) == text else {
+                            completion(false); return
+                        }
                         key(36) // Return
                         completion(true)
                     }
@@ -56,30 +71,38 @@ enum Typist {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForCodex(deadline: deadline, done) }
     }
 
-    /// Electron hides its accessibility tree until asked; then find the chat composer (a text area).
-    private static func focusComposer(pid: pid_t) {
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func isFocused(_ composer: AXUIElement, pid: pid_t) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let focused = attribute(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return false }
+        return CFEqual(focused, composer)
+    }
+
+    private static func findComposer(pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        var win: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &win) == .success,
-              let window = win else { return }
+        guard let window = attribute(app, kAXFocusedWindowAttribute) else { return nil }
         var budget = 4000
-        var found: AXUIElement?
-        func walk(_ el: AXUIElement, depth: Int) {
-            guard budget > 0, depth < 40 else { return }
+        func walk(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+            guard budget > 0, depth < 55 else { return nil }
             budget -= 1
-            var role: CFTypeRef?
-            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role)
-            if (role as? String) == kAXTextAreaRole as String { found = el } // keep the last (bottom) one
-            var kids: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
-                  let children = kids as? [AXUIElement] else { return }
-            for c in children { walk(c, depth: depth + 1) }
+            if (attribute(el, kAXRoleAttribute) as? String) == kAXTextAreaRole as String,
+               (attribute(el, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true {
+                return el
+            }
+            let children = attribute(el, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            for child in children.reversed() {
+                if let composer = walk(child, depth: depth + 1) { return composer }
+            }
+            return nil
         }
-        walk(window as! AXUIElement, depth: 0)
-        if let found {
-            AXUIElementSetAttributeValue(found, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        }
+        return walk(window as! AXUIElement, depth: 0)
     }
 
     private static func type(_ text: String) {
@@ -111,11 +134,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var timer: DispatchSourceTimer?
 
+    private let logger = Logger(subsystem: "com.manikpruthi.codexresumer", category: "resume")
     private var paused: [PausedChat] = []
+    private var historyUnavailable = false
     private var limits: Limits?
     private var limitsFetchedAt = Date.distantPast
     private var fetching = false
-    private var nextCheck = Date.distantPast       // when to re-ask codex about the reset
     private var resuming = false
     private var attempts: [String: Int] = [:]      // failed turn id → resume attempts
     private var lastAttempt: [String: Date] = [:]  // thread id → last time we typed into it
@@ -124,6 +148,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Paused chats the user wants resumed (ticked in the menu).
     private var selected: [PausedChat] {
         ResumePolicy.selectedChats(paused, excluded: Settings.excluded)
+    }
+
+    private var readyToRetry: [PausedChat] {
+        let now = Date()
+        return selected.filter { chat in
+            (attempts[chat.turnID] ?? 0) < ResumePolicy.maxAttemptsPerTurn
+                && now.timeIntervalSince(lastAttempt[chat.threadID] ?? .distantPast) >= ResumePolicy.threadCooldown
+        }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -144,73 +176,113 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
-    // Core loop: cheap SQLite poll; only talks to codex while something is paused.
-    private func tick() {
-        paused = ResumePolicy.eligibleChats(ChatDB.pausedChats(), attempts: attempts)
-        updateIcon()
-        guard Settings.enabled, !selected.isEmpty, !resuming, Date() >= nextCheck else { return }
-        refreshLimits { [weak self] l in
-            guard let self else { return }
-            guard let l else {
-                self.nextCheck = Date().addingTimeInterval(300)
-                self.status = "Couldn't read usage from codex; retrying in 5 min"
-                return
-            }
-            if l.limited {
-                // Wait until the exhausted window(s) reset, plus a small grace period.
-                self.nextCheck = l.nextCheckDate()
-                self.status = ""
-                self.updateIcon()
-            } else {
-                self.resumeAll()
-            }
+    @discardableResult
+    private func reloadPaused() -> Bool {
+        let chats = ChatDB.pausedChats()
+        if chats == nil && !historyUnavailable {
+            logger.error("Could not read Codex history. Will retry.")
         }
+        historyUnavailable = chats == nil
+        if let chats { paused = chats }
+        updateIcon()
+        return chats != nil
     }
 
-    private func refreshLimits(_ done: ((Limits?) -> Void)? = nil) {
-        guard !fetching else { done?(limits); return }
+    // Poll live usage once per tick while a selected paused chat can be resumed.
+    private func tick() {
+        guard reloadPaused(), Settings.enabled, !readyToRetry.isEmpty, !resuming else { return }
+        refreshLimits()
+    }
+
+    private func refreshLimits() {
+        guard !fetching else { return }
         fetching = true
-        CodexCLI.readLimits { [weak self] l in
+        CodexCLI.readLimits { [weak self] snapshot in
             guard let self else { return }
             self.fetching = false
-            if let l { self.limits = l; self.limitsFetchedAt = Date() }
+            self.limits = snapshot
+            self.limitsFetchedAt = Date()
+
+            // A refresh started by the menu also satisfies a pending automatic check.
+            if Settings.enabled, !self.resuming, !self.readyToRetry.isEmpty {
+                switch snapshot?.allowed {
+                case true?:
+                    self.status = ""
+                    self.resumeAll()
+                case false?:
+                    self.status = "Waiting for Codex usage to become available"
+                case nil:
+                    self.status = "Couldn't verify Codex usage. Checking again shortly."
+                }
+            }
+            self.updateIcon()
             self.rebuildMenu()
-            done?(l)
         }
     }
 
     private func resumeAll(force: Bool = false) {
+        guard reloadPaused() else { return }
+        let due = force ? selected : readyToRetry
+        guard !due.isEmpty else { return }
         guard Typist.trusted else {
             status = "Needs Accessibility permission to type into Codex"
             updateIcon()
             return
         }
-        // Never nudge the same chat twice within 15 min (guards against a limit codex doesn't report).
-        let due = ResumePolicy.dueChats(selected, lastAttempt: lastAttempt, force: force)
-        guard !due.isEmpty else { return }
-        resume(queue: due, previous: NSWorkspace.shared.frontmostApplication)
+        resume(queue: due[...], previous: NSWorkspace.shared.frontmostApplication, force: force)
     }
 
-    private func resume(queue: [PausedChat], previous: NSRunningApplication?) {
-        guard let chat = queue.first else {
+    private func resume(queue: ArraySlice<PausedChat>, previous: NSRunningApplication?, force: Bool) {
+        let historyReady = reloadPaused()
+        // A chat may have continued or been unticked while an earlier chat was being resumed.
+        let selectedTurns = Set(selected.map(\.turnID))
+        guard historyReady, (force || Settings.enabled),
+              let index = queue.firstIndex(where: { selectedTurns.contains($0.turnID) }) else {
             resuming = false
-            nextCheck = Date().addingTimeInterval(30)
             if let previous, previous.bundleIdentifier != codexBundleID,
                previous.bundleIdentifier != Bundle.main.bundleIdentifier {
                 previous.activate()
             }
-            tick()
+            updateIcon()
+            rebuildMenu()
             return
         }
+        let chat = queue[index]
         resuming = true
+        if force {
+            logger.notice("Starting manual resume")
+        } else {
+            logger.notice("Starting automatic resume")
+        }
         attempts[chat.turnID, default: 0] += 1
         lastAttempt[chat.threadID] = Date()
-        Typist.send(Settings.message, to: chat.threadID) { [weak self] ok in
+        let message = Settings.message
+        Typist.send(message, to: chat.threadID) { [weak self] posted in
             guard let self else { return }
-            self.status = ok ? "Resumed “\(chat.title)”" : "Couldn't type into Codex for “\(chat.title)”"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                self.resume(queue: Array(queue.dropFirst()), previous: previous)
+            func next() {
+                self.resume(queue: queue.suffix(from: queue.index(after: index)), previous: previous, force: force)
             }
+            guard posted else {
+                self.logger.error("Could not send resume message to Codex")
+                self.status = "Couldn't send to “\(chat.title)”"
+                next()
+                return
+            }
+            let deadline = Date().addingTimeInterval(12)
+            func confirm() {
+                if ChatDB.recordedResume(for: chat, message: message) {
+                    self.logger.notice("Codex recorded the resume message")
+                    self.status = "Resumed “\(chat.title)”"
+                    next()
+                } else if Date() >= deadline {
+                    self.logger.error("Could not confirm resume message in Codex history")
+                    self.status = "Couldn't confirm resume for “\(chat.title)”"
+                    next()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: confirm)
+                }
+            }
+            confirm()
         }
     }
 
@@ -223,19 +295,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.image = img
         item.button?.appearsDisabled = !Settings.enabled
         let n = selected.count
-        if paused.isEmpty {
+        if historyUnavailable {
+            item.button?.toolTip = "Couldn’t read Codex history. Retrying shortly."
+        } else if paused.isEmpty {
             item.button?.toolTip = "Codex Resumer — no paused chats"
         } else if n == 0 {
             item.button?.toolTip = "\(paused.count) paused · none selected to resume"
-        } else if nextCheck > Date() {
-            item.button?.toolTip = "\(n) to resume \(Self.fmt(nextCheck))"
         } else {
             item.button?.toolTip = "\(n) to resume"
         }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        paused = ResumePolicy.eligibleChats(ChatDB.pausedChats(), attempts: attempts)
+        reloadPaused()
         rebuildMenu()
         if Date().timeIntervalSince(limitsFetchedAt) > 60 { refreshLimits() }
     }
@@ -262,14 +334,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        if historyUnavailable {
+            info("Couldn’t read Codex history. Retrying shortly.")
+        }
         if paused.isEmpty {
-            info("No chats paused by a limit")
+            if !historyUnavailable { info("No chats paused by a limit") }
         } else {
-            let when = nextCheck > Date() && !selected.isEmpty ? " · resume \(Self.fmt(nextCheck))" : ""
-            info("Paused chats — tick to auto-resume\(when)")
+            if selected.isEmpty {
+                info("All paused chats skipped. Click a chat to include it.")
+            } else {
+                info("Paused chats — tick to auto-resume")
+            }
             let skip = Settings.excluded
             for c in paused {
-                let i = action(Self.clip(c.title), #selector(toggleChat(_:)))
+                let retry = (attempts[c.turnID] ?? 0) >= ResumePolicy.maxAttemptsPerTurn && !skip.contains(c.threadID) ? " · retry manually" : ""
+                let i = action(Self.clip(c.title) + retry, #selector(toggleChat(_:)))
                 i.representedObject = c.threadID
                 i.state = skip.contains(c.threadID) ? .off : .on
                 i.toolTip = "Click to include or skip · hold ⌥ to open in Codex"
@@ -280,7 +359,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 open.isAlternate = true
             }
             let now = action("Resume Selected Now", #selector(resumeNow))
-            now.isEnabled = !selected.isEmpty
+            now.isEnabled = !selected.isEmpty && !historyUnavailable
         }
         if !status.isEmpty { info(status) }
 
@@ -308,7 +387,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var skip = Settings.excluded
         if skip.contains(id) { skip.remove(id) } else { skip.insert(id) }
         Settings.excluded = skip
-        nextCheck = .distantPast
         updateIcon()
         tick()
     }
@@ -319,7 +397,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEnabled() {
         Settings.enabled.toggle()
-        nextCheck = .distantPast
         updateIcon()
         tick()
     }
@@ -379,6 +456,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 extension App {
     /// The menu's text lines, built from live data. Waits for the usage read.
     static func menuLines() -> [String] {
+        let paused = ChatDB.pausedChats()
         var limits: Limits?
         let done = DispatchSemaphore(value: 0)
         CodexCLI.readLimits { limits = $0; done.signal() }
@@ -390,20 +468,30 @@ extension App {
             for w in [l.primary, l.secondary].compactMap({ $0 }) {
                 lines.append(line(w.minutes >= 1440 ? "Weekly" : "5-hour", w))
             }
-            lines.append("limited: \(l.limited), resume at: \(l.resumeAt.map(fmt) ?? "-")")
+            lines.append("Ordinary usage allowed: \(l.allowed.map { String($0) } ?? "unknown")")
         } else {
             lines.append("Usage unknown (codex not found or no response)")
         }
-        let paused = ChatDB.pausedChats()
-        lines.append(paused.isEmpty ? "No chats paused by a limit" : "Paused chats — tick to auto-resume")
         let skip = Settings.excluded
-        lines += paused.map { "\(skip.contains($0.threadID) ? "    " : "✓ ")\(clip($0.title))  [\($0.threadID)]" }
+        lines.append("Auto-resume enabled: \(Settings.enabled)")
+        if paused == nil {
+            lines.append("Couldn’t read Codex history")
+        } else if paused?.isEmpty == true {
+            lines.append("No chats paused by a limit")
+        } else {
+            lines.append(paused?.allSatisfy { skip.contains($0.threadID) } == true
+                         ? "All paused chats skipped. Click a chat to include it."
+                         : "Paused chats — tick to auto-resume")
+        }
+        lines += (paused ?? []).map { "\(skip.contains($0.threadID) ? "    " : "✓ ")\(clip($0.title))  [\($0.threadID)]" }
         lines.append("Accessibility trusted: \(Typist.trusted)")
         return lines
     }
 
     static func snapshot(to path: String) {
-        let raw = menuLines().filter { !$0.hasPrefix("limited:") && !$0.hasPrefix("Accessibility") }
+        let raw = menuLines().filter {
+            !$0.hasPrefix("Ordinary usage allowed:") && !$0.hasPrefix("Accessibility") && !$0.hasPrefix("Auto-resume enabled:")
+        }
         let rows: [(String, Bool)] = raw.map { line in
             let isChat = line.range(of: #"\[[0-9a-f-]+\]$"#, options: .regularExpression) != nil
             return (line.replacingOccurrences(of: #"\s+\[[0-9a-f-]+\]"#, with: "",

@@ -38,17 +38,76 @@ struct PausedChat: Equatable {
 }
 
 enum ChatDB {
-    /// Chats whose most recent turn failed with `usageLimitExceeded` in the last 8 days.
-    static func pausedChats(codexHome: String = codexHome, now: Date = Date()) -> [PausedChat] {
-        let path = codexHome + "/thread_history_1.sqlite"
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            sqlite3_close(db); return []
+    /// Apple's SQLite can refuse a read-only open of a checkpointed WAL database
+    /// after Codex removes the journal and shared-memory files.
+    private final class ReadFiles {
+        private let files = FileManager.default
+        private var scratch: URL?
+        private var snapshots: [String: Revision] = [:]
+
+        private struct Revision: Equatable {
+            let inode: NSNumber
+            let size: NSNumber
+            let modified: Date
         }
+
+        deinit {
+            if let scratch { try? files.removeItem(at: scratch) }
+        }
+
+        private func checkpoint(_ original: String) -> Revision? {
+            guard !files.fileExists(atPath: original + "-wal"),
+                  let attributes = try? files.attributesOfItem(atPath: original),
+                  let inode = attributes[.systemFileNumber] as? NSNumber,
+                  let size = attributes[.size] as? NSNumber,
+                  let modified = attributes[.modificationDate] as? Date else { return nil }
+            return Revision(inode: inode, size: size, modified: modified)
+        }
+
+        func uri(for original: String) -> String? {
+            let source = URL(fileURLWithPath: original)
+            if files.fileExists(atPath: original + "-wal") {
+                return source.absoluteString + "?mode=ro"
+            }
+            // Clone only a checkpointed file. The immutable flag applies to our private copy.
+            guard let revision = checkpoint(original) else { return nil }
+            if scratch == nil {
+                let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                guard (try? files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                  attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+                scratch = directory
+            }
+            guard let copy = scratch?.appendingPathComponent(source.lastPathComponent),
+                  copyfile(original, copy.path, nil, copyfile_flags_t(COPYFILE_CLONE)) == 0 else { return nil }
+            snapshots[original] = revision
+            return copy.absoluteString + "?mode=ro&immutable=1"
+        }
+
+        var isCurrent: Bool {
+            snapshots.allSatisfy { checkpoint($0.key) == $0.value }
+        }
+    }
+
+    /// Chats whose most recent turn failed with `usageLimitExceeded` in the last 8 days.
+    /// nil means the history could not be read.
+    static func pausedChats(codexHome: String = codexHome, now: Date = Date()) -> [PausedChat]? {
+        let history = codexHome + "/thread_history_1.sqlite"
+        let state = codexHome + "/state_5.sqlite"
+        guard FileManager.default.fileExists(atPath: history) else { return [] }
+        let cutoff = Int64(now.timeIntervalSince1970) - 8 * 86400
+        let files = ReadFiles()
+        guard let uri = files.uri(for: history) else { return nil }
+        var db: OpaquePointer?
         defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 2000)
-        let state = (codexHome + "/state_5.sqlite").replacingOccurrences(of: "'", with: "''")
-        let hasState = sqlite3_exec(db, "ATTACH DATABASE '\(state)' AS s", nil, nil, nil) == SQLITE_OK
+
+        let hasState = FileManager.default.fileExists(atPath: state)
+        if hasState {
+            guard let stateURI = files.uri(for: state) else { return nil }
+            let escapedURI = stateURI.replacingOccurrences(of: "'", with: "''")
+            guard sqlite3_exec(db, "ATTACH DATABASE '\(escapedURI)' AS s", nil, nil, nil) == SQLITE_OK else { return nil }
+        }
 
         let titleSQL = hasState
             ? "(SELECT COALESCE(NULLIF(name,''), NULLIF(title,''), id) FROM s.threads WHERE id = t.thread_id)"
@@ -56,7 +115,6 @@ enum ChatDB {
         let archivedSQL = hasState
             ? "AND COALESCE((SELECT archived FROM s.threads WHERE id = t.thread_id), 0) = 0"
             : ""
-        let cutoff = Int64(now.timeIntervalSince1970) - 8 * 86400
         let sql = """
             SELECT t.thread_id, t.turn_id, \(titleSQL)
             FROM thread_turns t
@@ -69,10 +127,15 @@ enum ChatDB {
             ORDER BY t.started_at
             """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
         var out: [PausedChat] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_DONE: return files.isCurrent ? out : nil
+            case SQLITE_ROW: break
+            default: return nil
+            }
             func col(_ i: Int32) -> String? {
                 sqlite3_column_text(stmt, i).map { String(cString: $0) }
             }
@@ -80,7 +143,33 @@ enum ChatDB {
             let title = (col(2) ?? tid).split(separator: "\n").first.map(String.init) ?? tid
             out.append(PausedChat(threadID: tid, turnID: turn, title: title))
         }
-        return out
+    }
+
+    static func recordedResume(for chat: PausedChat, message: String, codexHome: String = codexHome) -> Bool {
+        let history = codexHome + "/thread_history_1.sqlite"
+        let files = ReadFiles()
+        guard let uri = files.uri(for: history) else { return false }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return false }
+        let sql = """
+            SELECT 1 FROM thread_turns AS failed
+            JOIN thread_turns AS resumed ON resumed.thread_id = failed.thread_id
+              AND resumed.rollout_ordinal > failed.rollout_ordinal
+            JOIN thread_items AS message ON message.thread_id = resumed.thread_id
+              AND message.turn_id = resumed.turn_id AND message.item_id = resumed.first_user_item_id
+            WHERE failed.thread_id = ?1 AND failed.turn_id = ?2 AND message.item_type = 'userMessage'
+              AND json_extract(message.item_json, '$.content[0].text') = ?3
+            LIMIT 1
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, chat.threadID, -1, transient)
+        sqlite3_bind_text(stmt, 2, chat.turnID, -1, transient)
+        sqlite3_bind_text(stmt, 3, message, -1, transient)
+        return sqlite3_step(stmt) == SQLITE_ROW && files.isCurrent
     }
 }
 
@@ -95,10 +184,10 @@ struct Window: Equatable {
 struct Limits: Equatable {
     let primary: Window?
     let secondary: Window?
-    let allowed: Bool
+    let allowed: Bool?
 
     var limited: Bool {
-        !allowed || (primary?.usedPercent ?? 0) >= 100 || (secondary?.usedPercent ?? 0) >= 100
+        allowed != true || (primary?.usedPercent ?? 0) >= 100 || (secondary?.usedPercent ?? 0) >= 100
     }
     /// When every exhausted window has reset.
     var resumeAt: Date? {
@@ -217,6 +306,6 @@ enum CodexCLI {
                           minutes: (w["windowDurationMins"] as? NSNumber)?.intValue ?? 0)
         }
         return Limits(primary: window("primary"), secondary: window("secondary"),
-                      allowed: r["ordinaryUsageAllowed"] as? Bool ?? true)
+                      allowed: r["ordinaryUsageAllowed"] as? Bool)
     }
 }
