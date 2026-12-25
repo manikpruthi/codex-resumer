@@ -131,7 +131,6 @@ codex-resumer/
 ├── docs/
 │   ├── releasing.md           # manual Actions flow, artifact install & Mac-only checks
 │   └── screenshots/menu.png   # rendered with --snapshot
-├── AGENTS.md                  # agent rules and verification commands
 ├── build.sh                   # arm64 build + ad-hoc sign
 ├── test.sh                    # offline fixture tests + arm64 --dump smoke check
 ├── package.sh                 # release build → arm64 DMG + SHA256SUMS.txt in release/
