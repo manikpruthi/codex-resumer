@@ -26,3 +26,5 @@ release/
 # Agent instruction files live in global config
 AGENTS.md
 CLAUDE.md
+GEMINI.md
+.cursorrules
